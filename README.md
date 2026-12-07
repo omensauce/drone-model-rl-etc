@@ -6,6 +6,10 @@ An offline research prototype for following forest trails with RGB-D perception.
 
 *One synthetic RGB-D frame processed by the RealSense bench entry point in sample mode.*
 
+## Trail follower and RL tree correction (branch `trail-follow-rl-trees`)
+
+A geometric trail follower (`trailkit/follow.py`) plus a residual PPO policy that shifts the tracked line around trees (`trailkit/residual.py`, `trailkit/memory.py`), a joint synthetic + Freiburg segmentation checkpoint, a 7× faster renderer with bit-identical output, and a two-RealSense laptop demo (`demo_realsense.py`, `demo.bat`). On 100 held-out simulator seeds: heuristic 23% success / 34% collisions, follower 53% / 34%, follower + RL correction 70% / 28%. These are simulator numbers only. See [TRAIL_AND_TREES.md](TRAIL_AND_TREES.md) and the Russian work report [REPORT_2026-12-05_ru.md](REPORT_2026-12-05_ru.md).
+
 ## Run locally
 
 Use Python 3.11 or 3.12 and `uv`. Run the commands from the repository root. The original segmentation run recorded PyTorch 2.11.0+cu128 on an NVIDIA RTX 5080. The PPO smoke run used the CPU.

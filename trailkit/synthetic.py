@@ -20,6 +20,8 @@ class Scene:
             x=r.uniform(7,23); y=self.center(x)+r.uniform(-.7,.7); z=self.ground(x,y)
             self.boxes.append((np.array([x-.3,y-.35,z]),np.array([x+.3,y+.35,z+r.uniform(.6,2.4)]),3))
         self.boxes=[(l.astype(np.float32),h.astype(np.float32),c) for l,h,c in self.boxes]
+        # stacked copies for vectorized ray casting / collision (same values as self.boxes)
+        self._lo=np.stack([b[0] for b in self.boxes]); self._hi=np.stack([b[1] for b in self.boxes]); self._cl=np.array([b[2] for b in self.boxes],np.uint8)
     def center(self,x): return self.a*np.sin(self.k*x+self.phase)
     def ground(self,x,y): return self.slope[0]*x+self.slope[1]*y
     def heading(self,x): return np.arctan(self.a*self.k*np.cos(self.k*x+self.phase))
@@ -31,27 +33,54 @@ class Scene:
         t=np.where((t>0)&np.isfinite(t)&(t<=max_depth),t,np.inf).astype(np.float32)
         q=origin+D*np.where(np.isfinite(t),t,0)[...,None]; off=np.abs(q[...,1]-self.center(q[...,0])); mask=np.where(np.isfinite(t),np.where(off<self.width/2,1,np.where(np.sin(q[...,0]*1.9+q[...,1]*2.3)>.1,2,0)),4).astype(np.uint8)
         inv=1/np.where(np.abs(D)>1e-7,D,np.where(D>=0,1e-7,-1e-7))
-        for lo,hi,cl in self.boxes:
-            if np.linalg.norm(np.maximum(np.maximum(lo-origin,origin-hi),0))>max_depth*1.8: continue
-            a=(lo-origin)*inv;b=(hi-origin)*inv; enter=np.minimum(a,b).max(-1); leave=np.maximum(a,b).min(-1)
-            hit=(leave>=np.maximum(enter,0))&(leave>0); z=np.where(enter>0,enter,leave); update=hit&(z<t)&(z<=max_depth)
-            t[update]=z[update];mask[update]=cl
+        self._cast_boxes(origin,R@C,K,inv,t,mask,max_depth)
         valid=np.isfinite(t); depth=np.where(valid,t,0).astype(np.float32); q=origin+D*depth[...,None]
         r=np.random.default_rng(noise_seed); texture=(.86+.13*np.sin(q[...,0]*7+q[...,1]*8)+.09*np.sin(q[...,1]*29+q[...,2]*12)+r.normal(0,.05,(h,w)))
         rgb=np.clip(self.colors[mask]*texture[...,None]*self.tint,0,255).astype(np.uint8)
         return rgb,depth,mask,K
+    _CORNERS=np.array([[i>>2&1,i>>1&1,i&1] for i in range(8)],bool)
+    def _cast_boxes(self,origin,M,K,inv,t,mask,max_depth):
+        """Sequential slab ray/AABB test (in place on t, mask), identical to testing every ray against
+        every box, but each box is only tested on the rays inside its projected screen rectangle.
+        M maps camera-frame directions to world (D = M @ ray)."""
+        lo,hi=self._lo,self._hi; h,w=t.shape; fx,fy,cx,cy=K
+        near=np.linalg.norm(np.maximum(np.maximum(lo-origin,origin-hi),0),axis=1)<=max_depth*1.8
+        corners=np.where(self._CORNERS[None],hi[:,None],lo[:,None])            # B,8,3
+        cam=(corners-origin)@M                                                   # camera coords (right, down, forward)
+        z=cam[...,2]; front=(z>1e-4).all(1); behind=(z<=1e-4).all(1)
+        with np.errstate(divide='ignore',invalid='ignore'):
+            u=fx*cam[...,0]/z+cx; v=fy*cam[...,1]/z+cy
+        u0=np.where(front,np.floor(u.min(1))-1,0); u1=np.where(front,np.ceil(u.max(1))+1,w-1)
+        v0=np.where(front,np.floor(v.min(1))-1,0); v1=np.where(front,np.ceil(v.max(1))+1,h-1)
+        keep=near&~behind&(u1>=0)&(u0<=w-1)&(v1>=0)&(v0<=h-1)
+        for i in np.flatnonzero(keep):
+            ys=slice(int(max(v0[i],0)),int(min(v1[i],h-1))+1); xs=slice(int(max(u0[i],0)),int(min(u1[i],w-1))+1)
+            iv=inv[ys,xs]; ts=t[ys,xs]; ms=mask[ys,xs]
+            a=(lo[i]-origin)*iv;b=(hi[i]-origin)*iv; mn=np.minimum(a,b); mx=np.maximum(a,b)
+            enter=np.maximum(np.maximum(mn[...,0],mn[...,1]),mn[...,2]); leave=np.minimum(np.minimum(mx[...,0],mx[...,1]),mx[...,2])
+            hit=(leave>=np.maximum(enter,0))&(leave>0); zz=np.where(enter>0,enter,leave); update=hit&(zz<ts)&(zz<=max_depth)
+            ts[update]=zz[update];ms[update]=self._cl[i]
     def collision(self,pos,radius,half_height):
         if pos[2]-half_height<=self.ground(*pos[:2]): return True
-        for lo,hi,c in self.boxes:
-            if lo[2]<=pos[2]+half_height and hi[2]>=pos[2]-half_height:
-                d=np.maximum(np.maximum(lo[:2]-pos[:2],pos[:2]-hi[:2]),0)
-                if np.linalg.norm(d)<=radius: return True
-        return False
+        lo,hi=self._lo,self._hi; p=np.asarray(pos)
+        band=(lo[:,2]<=p[2]+half_height)&(hi[:,2]>=p[2]-half_height)
+        if not band.any(): return False
+        d=np.maximum(np.maximum(lo[band,:2]-p[:2],p[:2]-hi[band,:2]),0)
+        return bool((np.linalg.norm(d,axis=1)<=radius).any())
+    def clearance(self,pos,half_height):
+        """Oracle horizontal distance from pos to nearest box overlapping the height band (training/eval only)."""
+        lo,hi=self._lo,self._hi; p=np.asarray(pos)
+        band=(lo[:,2]<=p[2]+half_height)&(hi[:,2]>=p[2]-half_height)
+        if not band.any(): return np.inf
+        d=np.maximum(np.maximum(lo[band,:2]-p[:2],p[:2]-hi[band,:2]),0)
+        return float(np.linalg.norm(d,axis=1).min())
 
 def generate(cfg,root,scenes=None,pairs=None):
     from tqdm.auto import tqdm
-    s=cfg['synthetic']; w,h=cfg['image']['width'],cfg['image']['height']; n=scenes or s['scenes']; m=pairs or s['pairs_per_scene']
-    for i in tqdm(range(n),desc='scenes'):
+    s=cfg['synthetic']; n=scenes or s['scenes']; m=pairs or s['pairs_per_scene']
+    for i in tqdm(range(n),desc='scenes'): generate_scene(cfg,root,i,m)
+def generate_scene(cfg,root,i,m):
+        w,h=cfg['image']['width'],cfg['image']['height']
         seed=cfg['seed']+i; scene=Scene(seed); r=np.random.default_rng(seed+100000); group=f'synthetic_{seed:06d}'
         for j in range(m):
             x=r.uniform(0,25);y=scene.center(x)+r.uniform(-1.1,1.1);pos=[x,y,scene.ground(x,y)+cfg['drone']['height_agl_m']*r.uniform(.8,1.2)];yaw=scene.heading(x)+r.uniform(-.5,.5)

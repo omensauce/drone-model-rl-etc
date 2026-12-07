@@ -77,7 +77,36 @@ def sample_frames(path):
     yield cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB), depth.astype(np.float32) / 1000, metadata['K'], 0, None, perf_counter()
 
 
-def save_preview(out, rgb, prob, depth, bev, max_depth):
+def bench_state(cfg):
+    """State vector for the controller when no flight telemetry is wired in (hand-held / bench test).
+    On the aircraft replace velocity/yaw rate/bearing with PX4 odometry and the mission bearing."""
+    d = cfg['drone']
+    radius = float(np.linalg.norm(np.asarray(d['size_m'][:2]) / 2) + d['margin_m'])
+    half = d['size_m'][2] / 2 + d['margin_m']
+    return np.array([0, 0, 0, 0, 1, radius, half, d['max_speed_mps'], d['max_accel_mps2'], d['response_s'],
+                     d['max_yaw_rate_rad_s'], d['height_agl_m']], np.float32)
+
+
+def draw_centreline(panel, bev, follower, cfg):
+    """Overlay fitted trail centreline (yellow) and look-ahead points on the BEV panel (forward up)."""
+    est = follower.estimate if follower is not None else None
+    if est is None or not est.ok or follower.coef is None:
+        return panel
+    g, n = cfg['map'], bev.shape[1]
+    sx, sy = panel.shape[1] / n, panel.shape[0] / n
+    def px(x, y):
+        i = (x - g['x_min']) / (g['x_max'] - g['x_min']) * n
+        j = (y - g['y_min']) / (g['y_max'] - g['y_min']) * n
+        return int(j * sx), int(panel.shape[0] - i * sy)
+    xs = np.linspace(0, 7, 30)
+    pts = np.array([px(x, np.polyval(follower.coef, x)) for x in xs], np.int32)
+    cv2.polylines(panel, [pts], False, (0, 230, 255), 2, cv2.LINE_AA)
+    for x, y, _ in est.points:
+        cv2.circle(panel, px(x, y), 2, (255, 255, 255), -1)
+    return panel
+
+
+def save_preview(out, rgb, prob, depth, bev, max_depth, follower=None, cfg=None, command=None):
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     trail = prob[..., 1:2]
     overlay = (bgr * (1 - .6 * trail) + np.array([64, 220, 64]) * (.6 * trail)).astype(np.uint8)
@@ -87,7 +116,12 @@ def save_preview(out, rgb, prob, depth, bev, max_depth):
     panels = [('RGB + trail probability', overlay), ('Depth in range', shades)]
     if bev is not None:
         grid = np.stack([bev[4] * .28, bev[0], bev[1]], axis=-1)
-        panels.append(('BEV / forward up', np.uint8(grid[::-1] * 255)))
+        grid = cv2.resize(np.uint8(grid[::-1] * 255), (192, 192), interpolation=cv2.INTER_NEAREST)
+        grid = draw_centreline(np.ascontiguousarray(grid), bev, follower, cfg)
+        label = 'BEV / forward up'
+        if command is not None:
+            label += ' f%+.2f l%+.2f y%+.2f' % tuple(command)
+        panels.append((label, grid))
     images = []
     for label, panel in panels:
         panel = cv2.resize(panel, (320, 192), interpolation=cv2.INTER_NEAREST)
@@ -111,6 +145,9 @@ def main():
     parser.add_argument('--frames', type=int, help='Stop after this many processed frames')
     parser.add_argument('--preview-every', type=int, default=30)
     parser.add_argument('--out', type=Path)
+    parser.add_argument('--checkpoint', type=Path, default=Path('data/checkpoints/segmentation_joint.pt'),
+                        help='segmentation weights (joint synthetic+Freiburg by default)')
+    parser.add_argument('--residual', type=Path, help='residual tree-avoidance policy (.onnx or .zip) on top of the follower')
     args = parser.parse_args()
     if (args.pitch is None) != (args.offset is None):
         parser.error('Supply both --pitch and --offset for bench BEV.')
@@ -126,9 +163,20 @@ def main():
     if args.sample and cam is None:
         cam = json.loads((args.sample / 'meta.json').read_text())['camera']
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    model = Predictor('data/checkpoints/segmentation_freiburg.pt', device, (width, height))
+    model = Predictor(args.checkpoint, device, (width, height))
     source_frames = sample_frames(args.sample) if args.sample else realsense_frames(args.serial, args.bag)
     out = args.out or Path('data/live') / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    if cam is not None:
+        if args.residual:
+            from trailkit.residual import ResidualController
+            controller = ResidualController.load(cfg, args.residual)
+            follower = controller.follower
+        else:
+            from trailkit.follow import TrailFollower
+            controller = follower = TrailFollower(cfg)
+        state = bench_state(cfg)
+    else:
+        controller = follower = None
     count = 0
     try:
         for rgb, depth, intr, number, skew, started in source_frames:
@@ -136,6 +184,8 @@ def main():
             probability = model(rgb)
             probability[~rgb.any(axis=2)] = 0
             bev = fuse([(depth, probability, K, cam)], cfg) if cam is not None else None
+            command = controller({'map': bev, 'state': state}) if controller is not None else None
+            est = follower.estimate if follower is not None else None
             elapsed_ms = (perf_counter() - started) * 1000
             fill = float(np.mean((depth > 0) & (depth <= args.max_depth)))
             if count == 0:
@@ -143,11 +193,15 @@ def main():
             with (out / 'telemetry.csv').open('a', newline='') as file:
                 writer = csv.writer(file)
                 if count == 0:
-                    writer.writerow(['depth_frame', 'rgb_depth_skew_ms', 'processing_ms', 'depth_in_range_fraction'])
-                writer.writerow([number, skew, round(elapsed_ms, 2), round(fill, 4)])
+                    writer.writerow(['depth_frame', 'rgb_depth_skew_ms', 'processing_ms', 'depth_in_range_fraction',
+                                     'trail_ok', 'trail_rows', 'trail_offset_m', 'cmd_forward', 'cmd_lateral', 'cmd_yaw'])
+                trail = [int(est.ok), est.rows, round(float(np.polyval(follower.coef, 0)), 3) if follower.coef is not None else '']\
+                    if est is not None else ['', '', '']
+                cmd = [round(float(c), 3) for c in command] if command is not None else ['', '', '']
+                writer.writerow([number, skew, round(elapsed_ms, 2), round(fill, 4), *trail, *cmd])
             count += 1
             if (count - 1) % args.preview_every == 0 or count == args.frames:
-                save_preview(out, rgb, probability, depth, bev, args.max_depth)
+                save_preview(out, rgb, probability, depth, bev, args.max_depth, follower, cfg, command)
                 print(f'{count} frames | {elapsed_ms:.1f} ms processing | {fill:.1%} depth in range | {out}', flush=True)
             if count == args.frames:
                 break

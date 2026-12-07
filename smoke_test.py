@@ -20,6 +20,13 @@ with tempfile.TemporaryDirectory() as tmp:
     p=Path(tmp)/'packed.png';a=np.array([[.2,1.4],[3.,9.]],dtype='<f4');cv2.imwrite(str(p),a.view(np.uint8).reshape(2,2,4));assert np.array_equal(decode_depth(p,'tartan_f32'),a)
     bev=fuse(frames,cfg);assert bev.shape==(6,48,48) and np.isfinite(bev).all()
 torch.set_num_threads(2);net=TrailNet();x=torch.rand(2,3,64,96);y=torch.randint(0,5,(2,64,96));opt=torch.optim.Adam(net.parameters());loss=loss_fn(net(x),y);loss.backward();opt.step();assert torch.isfinite(loss);print('PASS: renderer, registration/crop, depth and mask IO, Tartan byte decode, BEV, segmentation optimizer step')
+from trailkit.follow import TrailFollower
+from trailkit.memory import OccupancyMemory
+state=np.array([0,0,0,0,1,.645,.25,1.5,1.5,.35,.7,1.8],np.float32); f=TrailFollower(cfg); cmd=f({'map':bev,'state':state})
+assert f.estimate.ok and cmd.shape==(3,) and np.all(np.abs(cmd)<=1) and cmd[0]>0
+assert abs(np.polyval(f.coef,3.)-(scene.center(6.)-scene.center(3.))*np.cos(scene.heading(3)))<.6  # centreline near truth
+mem=OccupancyMemory(cfg,decay=1);occ=np.zeros((48,48));occ[16,26]=1;mem.update(occ);mem.update(occ*0,np.array([1.,0,0]));assert mem.grid[12,26]>.9
+print('PASS: trail follower centreline/command, occupancy memory warp')
 try:
     from stable_baselines3.common.env_checker import check_env
     from trailkit.env import TrailEnv
